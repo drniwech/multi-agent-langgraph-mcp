@@ -219,3 +219,6 @@ __marimo__/
 
 #IDE
 .idea
+
+#sqlite
+/scripts/mock_enterprise.db

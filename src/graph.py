@@ -1,74 +1,123 @@
-from typing import Literal
+import os
+import json
+from dotenv import load_dotenv
+from langchain_anthropic import ChatAnthropic
 from langgraph.graph import StateGraph, START, END
-from src.state import MultiAgentState, ComplianceReport, ComplianceInfraction
+
+from src.state import MultiAgentState, ComplianceReport
+# Import the tool function directly from your MCP server module
+from src.mcp.server import query_financial_database
+
+# Load environment variables (Make sure ANTHROPIC_API_KEY is set in your .env file)
+load_dotenv()
+
+# ==========================================
+# 1. Initialize LLM and Bind MCP Tools
+# ==========================================
+# Initialize the model
+model = ChatAnthropic(model="claude-3-5-sonnet-20240620", temperature=0)
+
+# Bind your FastMCP Python function as a tool directly to the model framework
+tools = [query_financial_database]
+model_with_tools = model.bind_tools(tools)
 
 
 # ==========================================
-# 1. Define the Node Functions
+# 2. Updated Node Functions with Live Tools
 # ==========================================
 
 def run_database_agent(state: MultiAgentState) -> dict:
-    """Agent A: Queries the mock enterprise DB using an MCP tool."""
-    print("--- [Agent A] Fetching Records from Database ---")
+    """Agent A: Generates the correct SQL and calls the local database tool."""
+    print("--- [Agent A] Fetching Records via MCP Tool ---")
     user_query = state.get("query")
 
-    # Mocking data payload returned via your MCP database tool
-    mock_mcp_output = [
-        {"transaction_id": "TX_9081", "amount": 15000, "flagged_account": True},
-        {"transaction_id": "TX_9082", "amount": 4200, "flagged_account": False}
+    system_prompt = (
+        "You are a database engineering agent. Translate the user's natural language request "
+        "into a valid SQL query and execute it using the query_financial_database tool. "
+        "Return the raw string results exactly as provided by the tool."
+    )
+
+    # Prompt the LLM with tool access
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_query}
     ]
 
-    # Return a dictionary updates the exact matching keys in MultiAgentState
-    return {"raw_database_results": mock_mcp_output}
+    response = model_with_tools.invoke(messages)
+
+    # Execute tool call dynamically if the model requested it
+    if response.tool_calls:
+        tool_call = response.tool_calls[0]
+        # Execute the function pythonically
+        print(f"    [Executing Tool] Query: {tool_call['args']['sql_query']}")
+        tool_output = query_financial_database(sql_query=tool_call['args']['sql_query'])
+    else:
+        # Fallback if the LLM didn't use the tool (e.g., if it wrote the SQL in text)
+        tool_output = response.content
+
+    # Clean the output into a dictionary if possible, or pass as raw text
+    try:
+        # Safely convert the string representation of a list of dicts back to Python data
+        # Note: In production, use standard json formatting in your tool output
+        cleaned_records = eval(tool_output) if isinstance(tool_output, str) and tool_output.startswith("[") else [
+            {"raw_data": tool_output}]
+    except Exception:
+        cleaned_records = [{"raw_data": tool_output}]
+
+    return {"raw_database_results": cleaned_records}
 
 
 def run_compliance_agent(state: MultiAgentState) -> dict:
-    """Agent B: Audits data against regulatory compliance rules."""
+    """Agent B: Structured Output audit check."""
     print("--- [Agent B] Auditing Records for Compliance ---")
     db_records = state.get("raw_database_results") or []
 
-    # In practice, pass 'db_records' into an LLM structured with a Pydantic schema.
-    # Mocking structured output detection:
-    mock_audit = ComplianceReport(
-        is_compliant=False,
-        infractions=[
-            ComplianceInfraction(
-                infraction_id="REG-ERR-04",
-                severity="CRITICAL",
-                reason="Transaction TX_9081 processed involving flagged high-risk counterparty."
-            )
-        ]
+    system_prompt = (
+        "You are an expert financial compliance auditor. Analyze the following transaction logs. "
+        "Identify any anomalies, such as transactions belonging to flagged accounts or suspicious transaction amounts. "
+        "You must output your findings matching the ComplianceReport schema structure precisely."
     )
 
-    return {"compliance_report": mock_audit}
+    # Force the model to output data that mirrors your Pydantic schema
+    model_with_structured_output = model.with_structured_output(ComplianceReport)
+
+    user_content = f"Database records to audit:\n{json.dumps(db_records)}"
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_content}
+    ]
+
+    # This returns a fully populated ComplianceReport Pydantic instance natively
+    structured_audit_report = model_with_structured_output.invoke(messages)
+
+    return {"compliance_report": structured_audit_report}
 
 
 def run_reporter_agent(state: MultiAgentState) -> dict:
-    """Agent C: Compiles an executive executive Markdown document."""
+    """Agent C: Summarization asset creation."""
     print("--- [Agent C] Writing Executive Compliance Report ---")
     records = state.get("raw_database_results")
     audit = state.get("compliance_report")
 
-    # Combine outputs into final asset layout
-    md_report = f"""# Enterprise Compliance Audit Report
+    system_prompt = (
+        "You are a corporate communication officer. Write an executive summary report in Markdown. "
+        "Summarize the findings clearly for a director-level review. Keep it concise, formal, and objective."
+    )
 
-## 📊 Database Query Results
-Processed {len(records or [])} financial transactions.
+    user_content = f"Raw Data:\n{json.dumps(records)}\n\nAudit Findings:\n{audit.model_dump_json() if audit else '{}'}"
 
-## ⚠️ Compliance Status
-**Status:** {'PASSED' if audit and audit.is_compliant else 'FAILED'}
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_content}
+    ]
 
-### Flagged Issues:
-"""
-    if audit:
-        for issue in audit.infractions:
-            md_report += f"- **[{issue.severity}]** {issue.reason} (Code: {issue.infraction_id})\n"
+    response = model.invoke(messages)
 
-    return {"final_markdown_report": md_report}
+    return {"final_markdown_report": response.content}
 
 
 # ==========================================
-# 2. Compile & Stitch the StateGraph
+# 3. Compile & Stitch the StateGraph
 # ==========================================
 
 # Initialize the state-machine workflow
@@ -89,16 +138,16 @@ workflow.add_edge("reporter_agent", END)
 app = workflow.compile()
 
 # ==========================================
-# 3. Execution Driver (Local Testing)
+# 4. Execution Driver (Local Testing)
 # ==========================================
 if __name__ == "__main__":
+    # Test input string
     initial_input = {
-        "query": "Select all corporate card expenses exceeding $4,000 from the past 48 hours.",
+        "query": "Give me all transactions from the system database.",
         "hallucination_logs": []
     }
 
-    print("🚀 Invoking Agentic Graph Pipeline...")
+    print("🚀 Invoking Live Agentic Graph Pipeline...")
     final_state = app.invoke(initial_input)
     print("\n📬 Final Generated Executive Summary:\n")
     print(final_state.get("final_markdown_report"))
-
